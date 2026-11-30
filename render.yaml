@@ -1,0 +1,9 @@
+# Render Blueprint: deploys index.html as a free static site.
+# The build copies only index.html into dist/, so tests/, tasks/ and CLAUDE.md
+# are kept out of the public site.
+services:
+  - type: web
+    name: gradient-descent-animation
+    runtime: static
+    buildCommand: mkdir -p dist && cp index.html dist/
+    staticPublishPath: dist

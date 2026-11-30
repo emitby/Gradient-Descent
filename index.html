@@ -1,0 +1,468 @@
+<!DOCTYPE html>
+<!--
+  Gradient Descent Line Animation
+  ===============================
+  A blue line y = m·x + b starts at random parameters and is pulled, one
+  gradient-descent step per animation frame, onto a yellow target line
+  y = m*·x + b* that is also random. The two lines are drawn on a Cartesian
+  plane (x, y ∈ [-10, 10]) with green gridlines.
+
+  Self-contained: no server, no build step, no dependencies. Open it in a browser.
+
+  Loss being minimised (mean squared vertical gap between the lines):
+
+      L(m, b) = (1/N) Σᵢ ( (m·xᵢ + b) − (m*·xᵢ + b*) )²
+
+  over N evenly spaced sample points xᵢ across the visible x-range.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gradient Descent Line Animation</title>
+<style>
+  :root {
+    --bg: #0b0f0c;
+    --panel: #141a16;
+    --text: #e6efe8;
+    --muted: #93a69a;
+    --blue: #3b82f6;
+    --yellow: #facc15;
+    --green: #22c55e;
+    --red: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 16px;
+    background: var(--bg);
+    color: var(--text);
+    font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    display: flex;
+    justify-content: center;
+  }
+  main { width: 100%; max-width: 640px; }
+
+  /* Status banner at the very top: hidden while running, shown on convergence
+     (green) or divergence (red). Its slot always takes up space so the layout
+     doesn't jump when it appears. */
+  #banner {
+    min-height: 2.6em;
+    margin-bottom: 10px;
+    padding: 0.5em 0.8em;
+    border-radius: 8px;
+    font-size: 1.15em;
+    font-weight: 700;
+    text-align: center;
+    visibility: hidden;
+  }
+  #banner.success { visibility: visible; background: rgba(34,197,94,0.15); color: var(--green); border: 1px solid var(--green); }
+  #banner.failure { visibility: visible; background: rgba(248,113,113,0.12); color: var(--red); border: 1px solid var(--red); }
+
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 16px;
+    margin-bottom: 12px;
+    padding: 10px 12px;
+    background: var(--panel);
+    border-radius: 8px;
+  }
+  .controls label { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .controls input[type=range] { width: 160px; accent-color: var(--green); }
+  .controls input[type=number] {
+    width: 6em; padding: 4px 6px; border-radius: 6px;
+    border: 1px solid #2c3a31; background: var(--bg); color: var(--text);
+  }
+  button {
+    margin-left: auto;
+    padding: 7px 16px;
+    border: 0;
+    border-radius: 6px;
+    background: var(--green);
+    color: #06210f;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  button:hover { filter: brightness(1.1); }
+  .hint { width: 100%; color: var(--muted); font-size: 0.85em; }
+
+  canvas {
+    display: block;
+    width: 100%;
+    aspect-ratio: 1 / 1;
+    background: #000;
+    border-radius: 8px;
+  }
+
+  .readout {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 6px 16px;
+    margin-top: 12px;
+    font-family: ui-monospace, Consolas, monospace;
+    font-size: 0.95em;
+  }
+  .blue { color: var(--blue); }
+  .yellow { color: var(--yellow); }
+  .muted { color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <div id="banner" role="status" aria-live="polite"></div>
+
+  <div class="controls">
+    <label>
+      Step size (η)
+      <input id="etaRange" type="range" min="0.001" max="0.05" step="0.001" value="0.01">
+      <input id="etaNumber" type="number" min="0.001" max="0.05" step="0.001" value="0.01">
+    </label>
+    <button id="restart" type="button">Start Over</button>
+    <div class="hint">
+      Larger steps converge faster. Above about 0.028 the slope overshoots and the descent diverges.
+    </div>
+  </div>
+
+  <canvas id="plane" aria-label="Cartesian plane showing the moving blue line and the yellow target line"></canvas>
+
+  <div class="readout">
+    <div class="blue"   id="eqLine"></div>
+    <div class="yellow" id="eqTarget"></div>
+    <div class="muted"  id="iter"></div>
+    <div class="muted"  id="loss"></div>
+  </div>
+</main>
+
+<script>
+"use strict";
+
+/* =====================================================================
+ * Constants
+ * ===================================================================== */
+
+/** Visible window of the Cartesian plane (math units). The plane is square. */
+const X_MIN = -10, X_MAX = 10, Y_MIN = -10, Y_MAX = 10;
+
+/**
+ * x-positions where the vertical gap between the two lines is measured.
+ * 41 points, spaced 0.5 apart, cover the whole visible range, so the loss
+ * reflects how far apart the lines look on screen.
+ */
+const SAMPLE_XS = Array.from({ length: 41 }, (_, i) => X_MIN + i * (X_MAX - X_MIN) / 40);
+
+/** Converged once both |m − m*| and |b − b*| are below this value. */
+const CONVERGENCE_TOL = 1e-3;
+
+/**
+ * Stop as diverged when the loss grows past this value (or stops being finite).
+ * The starting loss is at most a few thousand, so 1e8 can only happen when
+ * the step size is too large and every step makes things worse.
+ */
+const DIVERGENCE_LOSS = 1e8;
+
+/* =====================================================================
+ * Pure math (no DOM access)
+ * ===================================================================== */
+
+/**
+ * Return a uniformly random number in [lo, hi).
+ * @param {number} lo  Lower bound (inclusive).
+ * @param {number} hi  Upper bound (exclusive).
+ * @returns {number}
+ */
+function randomBetween(lo, hi) {
+  return lo + Math.random() * (hi - lo);
+}
+
+/**
+ * Make a random non-vertical line y = m·x + b that crosses the visible plane.
+ * The slope is limited to [-3, 3] so the line isn't nearly vertical, and the
+ * intercept to [-6, 6] so it starts well inside the view.
+ * @returns {{m: number, b: number}} Slope and intercept.
+ */
+function randomLine() {
+  return { m: randomBetween(-3, 3), b: randomBetween(-6, 6) };
+}
+
+/**
+ * Make a starting line and a target line that are clearly different, so the
+ * animation always has visible motion. Draws again until the slopes differ
+ * by more than 1 or the intercepts differ by more than 3.
+ * @returns {{line: {m:number,b:number}, target: {m:number,b:number}}}
+ */
+function randomPair() {
+  let line, target;
+  do {
+    line = randomLine();
+    target = randomLine();
+  } while (Math.abs(line.m - target.m) < 1 && Math.abs(line.b - target.b) < 3);
+  return { line, target };
+}
+
+/**
+ * Compute the loss and its gradient with respect to (m, b).
+ *
+ * With residual rᵢ = (m − m*)·xᵢ + (b − b*), the vertical gap at xᵢ:
+ *   L      = (1/N) Σ rᵢ²
+ *   ∂L/∂m  = (2/N) Σ rᵢ·xᵢ     (chain rule: ∂rᵢ/∂m = xᵢ)
+ *   ∂L/∂b  = (2/N) Σ rᵢ        (chain rule: ∂rᵢ/∂b = 1)
+ *
+ * Why the slope settles first: the curvature along m is 2·mean(xᵢ²) ≈ 70,
+ * but along b it is only 2. A single step size therefore moves m much faster
+ * than b, and plain gradient descent stays stable only while η < 2/70 ≈ 0.028.
+ *
+ * @param {{m:number,b:number}} line    Current (blue) line parameters.
+ * @param {{m:number,b:number}} target  Target (yellow) line parameters.
+ * @param {number[]} xs                 Sample x-positions.
+ * @returns {{loss: number, gradM: number, gradB: number}}
+ */
+function lossAndGradient(line, target, xs) {
+  const dm = line.m - target.m;
+  const db = line.b - target.b;
+  let loss = 0, gradM = 0, gradB = 0;
+  for (const x of xs) {
+    const r = dm * x + db;
+    loss  += r * r;
+    gradM += 2 * r * x;
+    gradB += 2 * r;
+  }
+  const n = xs.length;
+  return { loss: loss / n, gradM: gradM / n, gradB: gradB / n };
+}
+
+/**
+ * Take one gradient-descent step: θ ← θ − η·∇L(θ).
+ * @param {{m:number,b:number}} line    Current parameters (not modified).
+ * @param {{m:number,b:number}} target  Target parameters.
+ * @param {number} eta                  Step size η (> 0).
+ * @returns {{m:number,b:number}} The updated parameters as a new object.
+ */
+function gradientStep(line, target, eta) {
+  const { gradM, gradB } = lossAndGradient(line, target, SAMPLE_XS);
+  return { m: line.m - eta * gradM, b: line.b - eta * gradB };
+}
+
+/**
+ * Format a line as an equation string, e.g. "y = 1.234x − 0.567".
+ * @param {{m:number,b:number}} p  Line parameters.
+ * @returns {string}
+ */
+function formatEquation(p) {
+  const sign = p.b < 0 ? "−" : "+";
+  return `y = ${p.m.toFixed(3)}x ${sign} ${Math.abs(p.b).toFixed(3)}`;
+}
+
+/* =====================================================================
+ * Drawing
+ * ===================================================================== */
+
+const canvas = document.getElementById("plane");
+const ctx = canvas.getContext("2d");
+
+/**
+ * Match the canvas's pixel buffer to its on-screen size times the
+ * devicePixelRatio, so lines stay sharp on high-DPI screens.
+ * Side effect: resizes the canvas and resets its transform to 1 unit = 1 CSS pixel.
+ */
+function resizeCanvas() {
+  const dpr = window.devicePixelRatio || 1;
+  const size = canvas.clientWidth;
+  canvas.width = Math.round(size * dpr);
+  canvas.height = Math.round(size * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+
+/**
+ * Convert math coordinates to canvas (CSS pixel) coordinates.
+ * The canvas y-axis points down, so y is flipped.
+ * @param {number} x  Math x.
+ * @param {number} y  Math y.
+ * @returns {[number, number]} [px, py]
+ */
+function toCanvas(x, y) {
+  const size = canvas.clientWidth;
+  return [
+    (x - X_MIN) / (X_MAX - X_MIN) * size,
+    (Y_MAX - y) / (Y_MAX - Y_MIN) * size,
+  ];
+}
+
+/**
+ * Draw the green grid (every 1 unit), brighter green axes, and labels every 2 units.
+ * Side effect: paints onto the canvas.
+ */
+function drawGrid() {
+  const size = canvas.clientWidth;
+  ctx.fillStyle = "#000";
+  ctx.fillRect(0, 0, size, size);
+
+  // Minor gridlines: dim green, one per integer.
+  ctx.strokeStyle = "rgba(34, 197, 94, 0.35)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let v = X_MIN; v <= X_MAX; v++) {
+    const [px] = toCanvas(v, 0);
+    ctx.moveTo(px, 0); ctx.lineTo(px, size);
+  }
+  for (let v = Y_MIN; v <= Y_MAX; v++) {
+    const [, py] = toCanvas(0, v);
+    ctx.moveTo(0, py); ctx.lineTo(size, py);
+  }
+  ctx.stroke();
+
+  // Axes: solid bright green, thicker, so the origin is easy to find.
+  ctx.strokeStyle = "#22c55e";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  const [ox, oy] = toCanvas(0, 0);
+  ctx.moveTo(ox, 0); ctx.lineTo(ox, size);
+  ctx.moveTo(0, oy); ctx.lineTo(size, oy);
+  ctx.stroke();
+
+  // Tick labels every 2 units (skip 0 and the edges so they don't crowd).
+  ctx.fillStyle = "#22c55e";
+  ctx.font = "11px ui-monospace, Consolas, monospace";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "top";
+  for (let v = X_MIN + 2; v < X_MAX; v += 2) {
+    if (v === 0) continue;
+    const [px] = toCanvas(v, 0);
+    ctx.fillText(String(v), px, oy + 4);
+  }
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  for (let v = Y_MIN + 2; v < Y_MAX; v += 2) {
+    if (v === 0) continue;
+    const [, py] = toCanvas(0, v);
+    ctx.fillText(String(v), ox + 5, py);
+  }
+}
+
+/**
+ * Draw y = m·x + b across the visible x-range. Segments that run off the
+ * top or bottom are clipped by the canvas edge.
+ * @param {{m:number,b:number}} p  Line parameters.
+ * @param {string} color          CSS stroke colour.
+ * @param {number} width          Stroke width in CSS pixels.
+ */
+function drawLine(p, color, width) {
+  const [x1, y1] = toCanvas(X_MIN, p.m * X_MIN + p.b);
+  const [x2, y2] = toCanvas(X_MAX, p.m * X_MAX + p.b);
+  ctx.strokeStyle = color;
+  ctx.lineWidth = width;
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(x1, y1);
+  ctx.lineTo(x2, y2);
+  ctx.stroke();
+}
+
+/* =====================================================================
+ * App state, UI and animation loop
+ * ===================================================================== */
+
+const banner    = document.getElementById("banner");
+const etaRange  = document.getElementById("etaRange");
+const etaNumber = document.getElementById("etaNumber");
+const eqLine    = document.getElementById("eqLine");
+const eqTarget  = document.getElementById("eqTarget");
+const iterEl    = document.getElementById("iter");
+const lossEl    = document.getElementById("loss");
+
+/**
+ * Mutable simulation state.
+ * status: "running" → still descending; "converged" / "diverged" → stopped.
+ */
+const state = { line: null, target: null, iteration: 0, status: "running" };
+
+/**
+ * Read the current step size from the controls. The slider and number box are
+ * kept in sync, so the number box is the single source. Invalid or
+ * out-of-range input is clamped to the slider's [min, max].
+ * @returns {number} η
+ */
+function currentEta() {
+  const v = parseFloat(etaNumber.value);
+  const lo = parseFloat(etaNumber.min), hi = parseFloat(etaNumber.max);
+  return Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : lo;
+}
+
+// Keep the slider and the number box in sync. A change applies from the next
+// frame onward, so the step size can be adjusted during a run.
+etaRange.addEventListener("input", () => { etaNumber.value = etaRange.value; });
+etaNumber.addEventListener("input", () => { etaRange.value = String(currentEta()); });
+
+/**
+ * Pick two new random lines, clear the banner, and restart the descent.
+ * Side effects: replaces `state`, hides the banner, redraws.
+ */
+function startOver() {
+  const { line, target } = randomPair();
+  state.line = line;
+  state.target = target;
+  state.iteration = 0;
+  state.status = "running";
+  banner.className = "";
+  banner.textContent = "";
+  render();
+}
+
+/**
+ * Redraw the plane and lines, and update the readouts.
+ * The yellow target is drawn wider underneath so the blue line stays visible
+ * on top of it when they meet.
+ */
+function render() {
+  drawGrid();
+  drawLine(state.target, "#facc15", 5);
+  drawLine(state.line, "#3b82f6", 2.5);
+
+  const { loss } = lossAndGradient(state.line, state.target, SAMPLE_XS);
+  eqLine.textContent   = `Blue:   ${formatEquation(state.line)}`;
+  eqTarget.textContent = `Yellow: ${formatEquation(state.target)}`;
+  iterEl.textContent   = `Iteration: ${state.iteration}`;
+  lossEl.textContent   = `Loss: ${loss.toExponential(3)}`;
+}
+
+/**
+ * One animation frame: if still running, take one gradient step, check for
+ * convergence or divergence, then redraw. Re-schedules itself forever, and
+ * simply does nothing once stopped, so Start Over just resets the state.
+ */
+function frame() {
+  if (state.status === "running") {
+    state.line = gradientStep(state.line, state.target, currentEta());
+    state.iteration++;
+
+    const { loss } = lossAndGradient(state.line, state.target, SAMPLE_XS);
+    const converged =
+      Math.abs(state.line.m - state.target.m) < CONVERGENCE_TOL &&
+      Math.abs(state.line.b - state.target.b) < CONVERGENCE_TOL;
+
+    if (converged) {
+      state.status = "converged";
+      banner.className = "success";
+      banner.textContent = "Equations converged successfully!";
+    } else if (!Number.isFinite(loss) || loss > DIVERGENCE_LOSS) {
+      state.status = "diverged";
+      banner.className = "failure";
+      banner.textContent = "Diverged: the step size is too large. Lower it and press Start Over.";
+    }
+    render();
+  }
+  requestAnimationFrame(frame);
+}
+
+document.getElementById("restart").addEventListener("click", startOver);
+
+// Redraw at the new size when the window is resized (canvas width is fluid).
+window.addEventListener("resize", () => { resizeCanvas(); render(); });
+
+resizeCanvas();
+startOver();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
